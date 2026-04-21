@@ -1010,10 +1010,7 @@ func (h *uploadContentHandler) Handle(ctx context.Context, r *uploadContentReque
 		}
 	case "NEWLINE_DELIMITED_JSON":
 		for _, f := range tableContent.Schema.Fields {
-			columns = append(columns, &types.Column{
-				Name: f.Name,
-				Type: types.Type(f.Type),
-			})
+			columns = append(columns, types.NewColumnWithSchema(f))
 		}
 		columnMap := map[string]*types.Column{}
 		for _, col := range columns {
@@ -3031,15 +3028,14 @@ func normalizeInsertValue(v interface{}, field *bigqueryv2.TableFieldSchema) (in
 			}
 			columnNameToValueMap[columnName] = value
 		}
-		fields := make([]map[string]interface{}, 0, len(fieldMap))
 		for _, f := range field.Fields {
 			value, exists := columnNameToValueMap[f.Name]
 			if !exists {
 				return nil, fmt.Errorf("failed to find value from %s", f.Name)
 			}
-			fields = append(fields, map[string]interface{}{f.Name: value})
+			columnNameToValueMap[f.Name] = value
 		}
-		return fields, nil
+		return columnNameToValueMap, nil
 	}
 	return v, nil
 }
@@ -3049,11 +3045,25 @@ func (h *tabledataInsertAllHandler) Handle(ctx context.Context, r *tabledataInse
 	if err != nil {
 		return nil, err
 	}
+	fieldMap := map[string]*bigqueryv2.TableFieldSchema{}
+	for _, f := range content.Schema.Fields {
+		fieldMap[f.Name] = f
+	}
+
 	data := types.Data{}
 	for _, row := range r.req.Rows {
 		rowData := map[string]interface{}{}
 		for k, v := range row.Json {
-			rowData[k] = v
+			field, exists := fieldMap[k]
+			if !exists {
+				rowData[k] = v
+				continue
+			}
+			normalizedValue, err := normalizeInsertValue(v, field)
+			if err != nil {
+				return nil, err
+			}
+			rowData[k] = normalizedValue
 		}
 		data = append(data, rowData)
 	}
