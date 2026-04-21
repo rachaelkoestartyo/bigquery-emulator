@@ -109,11 +109,10 @@ func (c *TableCell) Data() (interface{}, error) {
 		if v == nil {
 			return nil, nil
 		}
-		text, ok := v.(string)
-		if !ok {
-			return nil, fmt.Errorf("failed to cast to string from %s", v)
+		if s, ok := v.(string); ok {
+			return s, nil
 		}
-		return text, nil
+		return fmt.Sprint(v), nil
 	}
 }
 
@@ -160,9 +159,11 @@ func (c *TableCell) AVROValue(schema *types.AVROFieldSchema) (interface{}, error
 		if v == nil {
 			return map[string]interface{}{schema.Type.Key(): nil}, nil
 		}
-		text, ok := v.(string)
-		if !ok {
-			return nil, fmt.Errorf("failed to cast to string from %s", v)
+		var text string
+		if s, ok := v.(string); ok {
+			text = s
+		} else {
+			text = fmt.Sprint(v)
 		}
 		// Use AVROPrimitiveValue for AVRO encoding (returns AVRO primitive types)
 		// instead of CastValue (which returns Go native types)
@@ -222,9 +223,11 @@ func (c *TableCell) AppendValueToARROWBuilder(builder array.Builder) error {
 		if v == nil {
 			return types.AppendValueToARROWBuilder(nil, builder)
 		}
-		text, ok := v.(string)
-		if !ok {
-			return fmt.Errorf("failed to cast to string from %s", v)
+		var text string
+		if s, ok := v.(string); ok {
+			text = s
+		} else {
+			text = fmt.Sprint(v)
 		}
 		return types.AppendValueToARROWBuilder(&text, builder)
 	}
@@ -236,20 +239,66 @@ func Format(schema *bigqueryv2.TableSchema, rows []*TableRow, useInt64Timestamp 
 	}
 	formattedRows := make([]*TableRow, 0, len(rows))
 	for _, row := range rows {
-		cells := make([]*TableCell, 0, len(row.F))
-		for colIdx, cell := range row.F {
-			if schema.Fields[colIdx].Type == "TIMESTAMP" && cell.V != nil {
-				t, _ := zetasqlite.TimeFromTimestampValue(cell.V.(string))
-				cells = append(cells, &TableCell{
-					V: fmt.Sprint(t.UnixMicro()),
-				})
-			} else {
-				cells = append(cells, cell)
-			}
-		}
-		formattedRows = append(formattedRows, &TableRow{
-			F: cells,
-		})
+		formattedRows = append(formattedRows, formatRow(schema, row))
 	}
 	return formattedRows
+}
+
+func formatRow(schema *bigqueryv2.TableSchema, row *TableRow) *TableRow {
+	if schema == nil || row == nil {
+		return row
+	}
+	cells := make([]*TableCell, 0, len(row.F))
+	for colIdx, cell := range row.F {
+		var fieldSchema *bigqueryv2.TableFieldSchema
+		if colIdx < len(schema.Fields) {
+			fieldSchema = schema.Fields[colIdx]
+		}
+		cells = append(cells, formatCell(fieldSchema, cell))
+	}
+	return &TableRow{F: cells}
+}
+
+func formatCell(fieldSchema *bigqueryv2.TableFieldSchema, cell *TableCell) *TableCell {
+	if cell == nil || fieldSchema == nil {
+		return cell
+	}
+
+	switch v := cell.V.(type) {
+	case TableRow:
+		formattedRow := formatRow(&bigqueryv2.TableSchema{Fields: fieldSchema.Fields}, &v)
+		return &TableCell{
+			V:     *formattedRow,
+			Bytes: cell.Bytes,
+			Name:  cell.Name,
+		}
+	case []*TableCell:
+		formattedCells := make([]*TableCell, 0, len(v))
+		elemSchema := &bigqueryv2.TableFieldSchema{
+			Name:   fieldSchema.Name,
+			Type:   fieldSchema.Type,
+			Mode:   "NULLABLE",
+			Fields: fieldSchema.Fields,
+		}
+		for _, elemCell := range v {
+			formattedCells = append(formattedCells, formatCell(elemSchema, elemCell))
+		}
+		return &TableCell{
+			V:     formattedCells,
+			Bytes: cell.Bytes,
+			Name:  cell.Name,
+		}
+	default:
+		if fieldSchema.Type == "TIMESTAMP" && cell.V != nil {
+			if s, ok := cell.V.(string); ok {
+				t, _ := zetasqlite.TimeFromTimestampValue(s)
+				return &TableCell{
+					V:     fmt.Sprint(t.UnixMicro()),
+					Bytes: cell.Bytes,
+					Name:  cell.Name,
+				}
+			}
+		}
+		return cell
+	}
 }
