@@ -105,11 +105,15 @@ type Column struct {
 }
 
 func (c *Column) FormatType() string {
+	return c.formatType(false)
+}
+
+func (c *Column) formatType(isNested bool) string {
 	var typ string
 	if c.Type.ZetaSQLTypeKind() == types.STRUCT {
 		formatTypes := make([]string, 0, len(c.Fields))
 		for _, field := range c.Fields {
-			formatTypes = append(formatTypes, fmt.Sprintf("`%s` %s", field.Name, field.FormatType()))
+			formatTypes = append(formatTypes, fmt.Sprintf("`%s` %s", field.Name, field.formatType(true)))
 		}
 		typ = fmt.Sprintf("STRUCT<%s>", strings.Join(formatTypes, ","))
 	} else {
@@ -117,7 +121,7 @@ func (c *Column) FormatType() string {
 	}
 	if c.Mode == RepeatedMode {
 		return fmt.Sprintf("ARRAY<%s>", typ)
-	} else if c.Mode == RequiredMode {
+	} else if c.Mode == RequiredMode && !isNested {
 		return fmt.Sprintf("%s NOT NULL", typ)
 	}
 	return typ
@@ -598,15 +602,14 @@ func normalizeData(v interface{}, field *bigqueryv2.TableFieldSchema) (interface
 			}
 			columnNameToValueMap[columnName] = value
 		}
-		fields := make([]map[string]interface{}, 0, len(fieldMap))
 		for _, f := range field.Fields {
 			value, exists := columnNameToValueMap[f.Name]
 			if !exists {
 				return nil, fmt.Errorf("failed to find value from %v by %s", columnNameToValueMap, f.Name)
 			}
-			fields = append(fields, map[string]interface{}{f.Name: value})
+			columnNameToValueMap[f.Name] = value
 		}
-		return fields, nil
+		return columnNameToValueMap, nil
 	}
 	return v, nil
 }

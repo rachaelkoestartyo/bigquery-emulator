@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/goccy/go-json"
 	"github.com/goccy/go-zetasqlite"
@@ -96,7 +97,11 @@ func (r *Repository) CreateTable(ctx context.Context, tx *connection.Tx, table *
 	}
 	fields := make([]string, 0, len(table.Schema.Fields))
 	for _, field := range table.Schema.Fields {
-		fields = append(fields, fmt.Sprintf("`%s` %s", field.Name, r.encodeSchemaField(field)))
+		colDef := r.encodeSchemaField(field)
+		if field.Mode == "REQUIRED" {
+			colDef += " NOT NULL"
+		}
+		fields = append(fields, fmt.Sprintf("`%s` %s", field.Name, colDef))
 	}
 	tablePath := r.tablePath(ref.ProjectId, ref.DatasetId, ref.TableId)
 	query := fmt.Sprintf("CREATE TABLE `%s` (%s)", tablePath, strings.Join(fields, ","))
@@ -385,8 +390,24 @@ func (r *Repository) convertValueToCell(value interface{}, schema *bigqueryv2.Ta
 		return &internaltypes.TableCell{V: internaltypes.TableRow{F: cells}, Bytes: totalBytes}, nil
 	}
 	if kind != reflect.Slice && kind != reflect.Array {
-		v := fmt.Sprint(value)
-		return &internaltypes.TableCell{V: v, Bytes: int64(len(v))}, nil
+		var v interface{}
+		if t, ok := value.(time.Time); ok && schema != nil {
+			switch schema.Type {
+			case string(types.FieldTimestamp):
+				v = t.UTC().Format("2006-01-02 15:04:05.999999 UTC")
+			case string(types.FieldDatetime):
+				v = t.Format("2006-01-02T15:04:05.999999")
+			case string(types.FieldDate):
+				v = t.Format("2006-01-02")
+			case string(types.FieldTime):
+				v = t.Format("15:04:05.999999")
+			default:
+				v = fmt.Sprint(value)
+			}
+		} else {
+			v = fmt.Sprint(value)
+		}
+		return &internaltypes.TableCell{V: v, Bytes: int64(len(fmt.Sprint(v)))}, nil
 	}
 	// array type
 	var (
@@ -485,45 +506,11 @@ func (r *Repository) AddTableData(ctx context.Context, tx *connection.Tx, projec
 		values := make([]interface{}, 0, len(table.Columns))
 		for _, column := range table.Columns {
 			if value, found := data[column.Name]; found {
-				isTimestampColumn := column.Type == types.TIMESTAMP
-				isJsonColumn := column.Type == types.JSON
-				isBytesColumn := column.Type == types.BYTES
-				inputString, isInputString := value.(string)
-
-				if isInputString && isTimestampColumn {
-					parsedTimestamp, err := zetasqlite.TimeFromTimestampValue(inputString)
-					// If we could parse the timestamp, use it when inserting, otherwise fallback to the supplied value
-					if err == nil {
-						values = append(values, parsedTimestamp)
-						continue
-					}
+				normalizedValue, err := normalizeValueForInsert(value, column)
+				if err != nil {
+					return err
 				}
-
-				if isInputString && isJsonColumn {
-					var jsonValue interface{}
-					if err := json.Unmarshal([]byte(inputString), &jsonValue); err != nil {
-						return fmt.Errorf("failed to unmarshal json value [%s]: %w", inputString, err)
-					}
-					values = append(values, jsonValue)
-					continue
-				}
-
-				if isInputString && isBytesColumn {
-					if inputString == "" {
-						values = append(values, []byte{})
-						continue
-					}
-
-					decoded, err := base64.StdEncoding.DecodeString(inputString)
-					if err != nil {
-						return fmt.Errorf("failed to decode base64 bytes: %v - %w", inputString, err)
-					}
-
-					values = append(values, decoded)
-					continue
-				}
-
-				values = append(values, value)
+				values = append(values, normalizedValue)
 			} else {
 				values = append(values, nil)
 			}
@@ -535,6 +522,76 @@ func (r *Repository) AddTableData(ctx context.Context, tx *connection.Tx, projec
 	}
 
 	return nil
+}
+
+func normalizeValueForInsert(value interface{}, column *types.Column) (interface{}, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if column.Mode == types.RepeatedMode {
+		rv := reflect.ValueOf(value)
+		if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+			return value, nil
+		}
+		res := make([]interface{}, 0, rv.Len())
+		elemColumn := *column
+		elemColumn.Mode = types.NullableMode
+		for i := 0; i < rv.Len(); i++ {
+			v, err := normalizeValueForInsert(rv.Index(i).Interface(), &elemColumn)
+			if err != nil {
+				return nil, err
+			}
+			res = append(res, v)
+		}
+		return res, nil
+	}
+	if column.Type == types.RECORD || column.Type == types.STRUCT {
+		m, ok := value.(map[string]interface{})
+		if !ok {
+			return value, nil
+		}
+		res := make(map[string]interface{}, len(column.Fields))
+		for _, field := range column.Fields {
+			if v, found := m[field.Name]; found {
+				nv, err := normalizeValueForInsert(v, field)
+				if err != nil {
+					return nil, err
+				}
+				res[field.Name] = nv
+			} else {
+				res[field.Name] = nil
+			}
+		}
+		return res, nil
+	}
+
+	inputString, isInputString := value.(string)
+	if isInputString {
+		switch column.Type {
+		case types.TIMESTAMP:
+			parsedTimestamp, err := zetasqlite.TimeFromTimestampValue(inputString)
+			if err == nil {
+				return parsedTimestamp, nil
+			}
+		case types.DATE, types.TIME, types.DATETIME:
+			// Let zetasqlite handle these strings via CastValue.
+			// But we can also parse them here to ensure they are valid.
+		case types.JSON:
+			var jsonValue interface{}
+			if err := json.Unmarshal([]byte(inputString), &jsonValue); err == nil {
+				return jsonValue, nil
+			}
+		case types.BYTES:
+			if inputString == "" {
+				return []byte{}, nil
+			}
+			decoded, err := base64.StdEncoding.DecodeString(inputString)
+			if err == nil {
+				return decoded, nil
+			}
+		}
+	}
+	return value, nil
 }
 
 func (r *Repository) DeleteTables(ctx context.Context, tx *connection.Tx, projectID, datasetID string, tables []*metadata.Table) error {
